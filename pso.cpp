@@ -93,6 +93,7 @@ static std::string  s_pending;
 
 static char      s_path[MAX_PATH];
 static UINT64    s_exeSize;
+static UINT64    s_otherExe;        // 0.4.1: the file was recorded by another exe; moved aside only once this one makes a device
 static int       s_testIgnoreExe;   // [Shaders] TestIgnoreExe: testing only - preload another exe's file
 static HANDLE    s_loaded;            // set when the file has been read
 static LONGLONG  s_t0;                // when the device appeared (QPC)
@@ -108,7 +109,7 @@ static LONGLONG s_t0Pre;   // when the preload started (QPC)
 // GLIDEPATH 0.4: stand-in pipelines ([Shaders] Async; see below)
 static int  s_async = 0, s_asyncThreads = 4, s_asyncMaxQueue = 256, s_asyncCompute = 0;
 static PFN_CPS s_aOrig;   // the game's CreatePipelineState (unhooked)
-static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued;
+static volatile LONG s_aMade, s_aShared, s_aReady, s_aFailed, s_aWaits, s_aNoRoom, s_aBusy, s_aQueued; static volatile LONG s_aPrivate;   // 0.4.1: private data calls passed to the real pipeline
 static volatile LONG64 s_aDrawsSkipped, s_aLatTotalUs, s_aDispatchSkipped;
 static volatile LONG s_aComputeMade;
 // GLIDEPATH 0.4: the indirect guard ([Shaders] AsyncComputeGuard). A skipped compute pass may
@@ -116,6 +117,7 @@ static volatile LONG s_aComputeMade;
 // buffer hung the GPU in Khazan (2026-11-30). While a compute stand-in compiles, and for
 // a moment after it is ready (its first real run), every ExecuteIndirect is held back.
 static int s_asyncGuard = 1;
+static int s_asyncWithMod = 0;   // [Shaders] AsyncWithD3D12Mod (0.4.1)
 static volatile LONG s_aComputePending;
 static volatile LONG64 s_aGuardUntil;   // QPC
 static volatile LONG64 s_aIndirectHeld;
@@ -123,14 +125,23 @@ static const int GUARD_AFTER_MS = 250;
 static volatile LONG s_aLatMaxUs;
 
 
-// The preload waits until the game has made this many pipelines itself: by
-// then its device is fully set up (command queues, NVIDIA's own settings).
-// Starting at device creation froze Galactic Racer at startup (2026-11-30:
-// the driver refused pipelines with E_OUTOFMEMORY and the game never got to
-// its first one).
-static const LONG PRELOAD_AFTER_GAME_PSOS = 200;   // default for [Shaders] PreloadAfter (testing: lower)
-static const DWORD PRELOAD_EXTRA_WAIT_MS  = 5000;
+// The preload and build-ahead wait until the game has created its own command
+// queues (PsoGameQueueReady) plus a brief settle: starting at D3D12CreateDevice
+// (before the game finished adapter probing / queue creation / driver init)
+// froze Galactic Racer and Lies of P (second launch) with E_OUTOFMEMORY.
+static const LONG PRELOAD_AFTER_GAME_PSOS = 20;    // default for [Shaders] PreloadAfter (testing: lower)
+static const DWORD PRELOAD_EXTRA_WAIT_MS  = 500;
 static const LONG PRELOAD_MAX_FAILS_IN_A_ROW = 5;
+static const LONG AHEAD_MAX_FAILS_IN_A_ROW   = 10;
+static volatile LONG   s_gameReady = 0;            // 1 once the game creates its own queue (or asks for a PSO)
+static volatile LONG64 s_gameReadyAt = 0;          // QPC when s_gameReady flipped to 1
+static volatile LONG   s_aheadStop = 0;            // 1 if the driver fails build-ahead (OOM / device lost)
+static volatile LONG   s_aheadFailRun = 0;
+static volatile LONG   s_guessActive = 0;          // workers currently building speculative compute guesses
+static volatile LONG   s_aheadCold = 0;            // 1 when build-ahead detects cold driver shader compiles (>=3 ms)
+static volatile LONG   s_aheadActive = 0;          // build-ahead workers currently inside BuildFromKey
+static volatile LONG   s_preCold = 0;              // 1 when preload detects cold driver shader compiles (>=3 ms)
+static volatile LONG   s_preActive = 0;            // preload workers currently inside BuildFromKey
 
 // ----------------------------------------------------------------------------
 // Hashing and byte helpers
@@ -304,14 +315,21 @@ static bool MakeKey(const D3D12_PIPELINE_STATE_STREAM_DESC* d, std::string& key,
 // ----------------------------------------------------------------------------
 static ID3D12RootSignature* RootSigFor(UINT64 h)
 {
+    std::vector<BYTE> rsCopy;
     AcquireSRWLockShared(&s_lock);
     auto it = s_rsMade.find(h);
     ID3D12RootSignature* rs = it != s_rsMade.end() ? it->second : NULL;
-    auto bt = s_rsBytes.find(h);
-    Blob b = bt != s_rsBytes.end() ? bt->second : Blob{ NULL, 0 };
+    if (!rs)
+    {
+        auto bt = s_rsBytes.find(h);
+        if (bt != s_rsBytes.end() && bt->second.p && bt->second.n)
+            rsCopy.assign(bt->second.p, bt->second.p + bt->second.n);
+    }
     ReleaseSRWLockShared(&s_lock);
-    if (!rs && !b.p) AheadRsBytes(h, b);
-    if (rs || !b.p) return rs;
+    if (rs) return rs;
+    Blob b = rsCopy.empty() ? Blob{ NULL, 0 } : Blob{ rsCopy.data(), (UINT32)rsCopy.size() };
+    if (!b.p) AheadRsBytes(h, b);
+    if (!b.p) return NULL;
     // our own call goes through the hooked CreateRootSignature too, so the
     // object gets its hash; the runtime returns the game's object for a
     // blob it has already seen
@@ -341,7 +359,9 @@ static HRESULT BuildFromKey(const std::string& key, ID3D12PipelineState** out, c
     std::vector<std::vector<D3D12_INPUT_ELEMENT_DESC>> layouts;
     std::vector<std::string> names;
     std::vector<std::vector<D3D12_VIEW_INSTANCE_LOCATION>> views;
+    std::vector<std::vector<BYTE>> shaderCopies;   // owns copies taken from s_fileBuf so PreloadWorker can free s_fileBuf safely
     names.reserve(64);
+    shaderCopies.reserve(8);
     size_t off = 0;
     for (size_t q = 0; q + 8 <= key.size(); )
     {
@@ -370,11 +390,21 @@ static HRESULT BuildFromKey(const std::string& key, ID3D12PipelineState** out, c
             D3D12_SHADER_BYTECODE sb = {};
             if (n)
             {
-                AcquireSRWLockShared(&s_lock);
-                auto it = s_shaderBytes.find(std::string(pay, 16));
-                Blob b = it != s_shaderBytes.end() ? it->second : Blob{ NULL, 0 };
-                ReleaseSRWLockShared(&s_lock);
-                if (!b.p) AheadShaderBytes(std::string(pay, 16), b);
+                std::string dg(pay, 16);
+                Blob b = { NULL, 0 };
+                // Prefer AheadShaderBytes (immutable lifetime) if present, otherwise copy from
+                // s_fileBuf under s_lock so freeing s_fileBuf after preload can never UAF here.
+                if (!AheadShaderBytes(dg, b))
+                {
+                    AcquireSRWLockShared(&s_lock);
+                    auto it = s_shaderBytes.find(dg);
+                    if (it != s_shaderBytes.end() && it->second.p && it->second.n == n)
+                    {
+                        shaderCopies.emplace_back(it->second.p, it->second.p + n);
+                        b = { shaderCopies.back().data(), n };
+                    }
+                    ReleaseSRWLockShared(&s_lock);
+                }
                 if (!b.p || b.n != n) { *why = "shader"; return E_FAIL; }
                 sb.pShaderBytecode = b.p; sb.BytecodeLength = b.n;
             }
@@ -463,11 +493,12 @@ static void LoadFile()
     UINT64 exe = *(const UINT64*)(b + 8);
     if (exe != s_exeSize && !s_testIgnoreExe)
     {
-        char old[MAX_PATH];
-        _snprintf_s(old, sizeof(old), _TRUNCATE, "%s.old", s_path);
-        MoveFileExA(s_path, old, MOVEFILE_REPLACE_EXISTING);
-        PLOG("SHADERS: the game's exe changed since the pipelines were recorded (%llu -> %llu bytes) - old file kept as .old, recording anew",
-             (unsigned long long)exe, (unsigned long long)s_exeSize);
+        // GLIDEPATH 0.4.1: not moved aside yet. Other programs in the game's folder load
+        // this DLL too - RE4's CrashReport.exe, started when the game crashes - and moving
+        // the file from there, while the game was still writing to it, left the game a new
+        // file of pipelines without their shaders (every one failed to preload next time).
+        // It is moved in PsoDeviceReady, once this exe has shown it is the game.
+        s_otherExe = exe;
         s_fileBuf.clear(); return;
     }
     size_t q = 16, good = 16;
@@ -562,9 +593,9 @@ static DWORD WINAPI WriterThread(LPVOID)
                  s_asked, s_served, s_compiled, s_recorded, s_notRecordable, held, pre);
             AheadStatus();
             if (s_async)
-                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld | no room %ld | made normally (busy) %ld",
+                PLOG("SHADERS: stand-ins %ld (+%ld asked again while compiling) | ready %ld, failed %ld | ready after avg %.0f ms, longest %.0f ms | draws skipped %lld | compute %ld, dispatches skipped %lld, indirect held %lld | waited %ld (private data %ld) | no room %ld | made normally (busy) %ld",
                      s_aMade, s_aShared, s_aReady, s_aFailed, s_aReady + s_aFailed ? s_aLatTotalUs / 1000.0 / (s_aReady + s_aFailed) : 0.0,
-                     s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aNoRoom, s_aBusy);
+                     s_aLatMaxUs / 1000.0, s_aDrawsSkipped, s_aComputeMade, s_aDispatchSkipped, s_aIndirectHeld, s_aWaits, s_aPrivate, s_aNoRoom, s_aBusy);
         }
     }
 }
@@ -576,10 +607,15 @@ static volatile LONG s_next;
 
 static DWORD WINAPI PreloadWorker(LPVOID)
 {
-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
     SetThreadDescription(GetCurrentThread(), L"Glidepath pipeline preload");
     for (;;)
     {
+        if (s_preStop) break;
+        // When the driver shader cache is cold (e.g. after a driver update): run full
+        // threads during startup/title screen (before gameplay asks for 50+ PSOs), then
+        // cap to 2 threads during play so we don't peg the driver compiler lock.
+        while (s_preCold && s_asked >= 50 && s_preActive >= 2 && !s_preStop) Sleep(5);
         if (s_preStop) break;
         LONG i = InterlockedIncrement(&s_next) - 1;
         if (i >= (LONG)s_work.size()) break;
@@ -590,32 +626,46 @@ static DWORD WINAPI PreloadWorker(LPVOID)
         if (have) { InterlockedIncrement(&s_preHad); InterlockedIncrement(&s_preDone); continue; }
         ID3D12PipelineState* pso = NULL;
         const char* why = "";
+        InterlockedIncrement(&s_preActive);
+        LARGE_INTEGER bt0, bt1; QueryPerformanceCounter(&bt0);
         HRESULT hr = BuildFromKey(key, &pso, &why);
+        QueryPerformanceCounter(&bt1);
+        InterlockedDecrement(&s_preActive);
+        double bms = (bt1.QuadPart - bt0.QuadPart) * 1000.0 / s_freq;
+        if (bms >= 3.0) InterlockedExchange(&s_preCold, 1);
+        else if (bms < 1.0) InterlockedExchange(&s_preCold, 0);
         if (SUCCEEDED(hr) && pso) { Hold(key, pso, false); InterlockedIncrement(&s_preMade); InterlockedExchange(&s_failRun, 0); }
         else
         {
             if (InterlockedIncrement(&s_preFailed) <= 3)
                 PLOG("SHADERS: a recorded pipeline couldn't be built (%s, 0x%08lX)", why, (unsigned long)hr);
-            // the driver saying no to several in a row, or running out of memory or losing the
-            // device: stop and leave the driver to the game
-            LONG run = InterlockedIncrement(&s_failRun);
-            if (hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
-                run >= PRELOAD_MAX_FAILS_IN_A_ROW)
+            // E_INVALIDARG (0x80070057) is a per-pipeline validation error (e.g. stream subobject
+            // the driver refuses on rebuild) - skip it without aborting thousands of valid pipelines.
+            // Fatal device / OOM errors or repeated non-INVALIDARG errors stop preload.
+            if (hr != E_INVALIDARG)
             {
-                if (InterlockedExchange(&s_preStop, 1) == 0)
-                    PLOG("SHADERS: preload STOPPED after %ld built (driver: 0x%08lX, %ld failures in a row) - the game carries on as without it",
-                         s_preMade, (unsigned long)hr, run);
+                LONG run = InterlockedIncrement(&s_failRun);
+                if (hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                    hr == DXGI_ERROR_DEVICE_HUNG || run >= PRELOAD_MAX_FAILS_IN_A_ROW)
+                {
+                    if (InterlockedExchange(&s_preStop, 1) == 0)
+                        PLOG("SHADERS: preload STOPPED after %ld built (driver: 0x%08lX, %ld failures in a row) - the game carries on as without it",
+                             s_preMade, (unsigned long)hr, run);
+                }
             }
         }
         InterlockedIncrement(&s_preDone);
+        if (s_preCold && s_asked >= 50) Sleep(1);
     }
     if (InterlockedDecrement(&s_preRunning) == 0)
     {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         PROCESS_MEMORY_COUNTERS_EX pm = { sizeof(pm) };
         K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm));
-        PLOG("SHADERS: preload %s %.1f s after it started - %ld built, %ld the game had already made, %ld failed | game memory %.0f MB",
-             s_preStop ? "STOPPED" : "done", Secs(now.QuadPart - s_t0Pre), s_preMade, s_preHad, s_preFailed, pm.PrivateUsage / 1048576.0);
+        double preSecs = Secs(now.QuadPart - s_t0Pre);
+        PLOG("SHADERS: preload %s %.1f s after it started - %ld built, %ld the game had already made, %ld failed%s | game memory %.0f MB",
+             s_preStop ? "STOPPED" : "done", preSecs, s_preMade, s_preHad, s_preFailed,
+             (!s_preStop && preSecs >= 5.0) ? " (cold driver cache rebuilt)" : "", pm.PrivateUsage / 1048576.0);
         // the recorded shader bytes aren't needed any more
         AcquireSRWLockExclusive(&s_lock);
         s_shaderBytes.clear(); s_rsBytes.clear();
@@ -625,12 +675,27 @@ static DWORD WINAPI PreloadWorker(LPVOID)
     return 0;
 }
 
+static DWORD UsableProcessors(DWORD all);
+
 static DWORD WINAPI PreloadStart(LPVOID)
 {
     WaitForSingleObject(s_loaded, INFINITE);
     if (!s_cfg.preload || s_work.empty()) return 0;
-    // not before the game has set its device up and started on its own pipelines
-    while (s_asked < s_cfg.after) Sleep(250);
+    // Wait until the game has created its own command queues (so its real device
+    // and driver state are set up) and either started asking for pipelines or
+    // settled after creating its queues.
+    while (!s_gameReady) Sleep(100);
+    for (;;)
+    {
+        if (s_asked >= s_cfg.after) break;
+        if (s_gameReadyAt)
+        {
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            double ms = (now.QuadPart - s_gameReadyAt) * 1000.0 / s_freq;
+            if ((s_asked > 0 && ms >= 1500.0) || ms >= 6000.0) break;
+        }
+        Sleep(100);
+    }
     Sleep(PRELOAD_EXTRA_WAIT_MS);
     int n = s_cfg.threads > 0 ? s_cfg.threads : 4;
     s_preTotal = (LONG)s_work.size();
@@ -731,9 +796,22 @@ struct AsyncPso final : ID3D12PipelineState
         if (r == 0) delete this;
         return (ULONG)r;
     }
+    // GLIDEPATH 0.4.1: objects attached with SetPrivateDataInterface live on the REAL
+    // pipeline. Mods that wrap D3D12 (RE4RS) attach their own objects to pipelines and
+    // expect D3D12's own handling of them; kept on a stand-in, replacing one crashed RE4
+    // inside D3D12Core (2026-12-01). So that call waits for the real pipeline and passes
+    // it on. Names and plain data stay on the stand-in (no wait) and are looked up on the
+    // real pipeline first once it exists.
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID g, UINT* size, void* data) override
     {
         if (!size) return E_INVALIDARG;
+        if (state == 1 && real)
+        {
+            UINT keep = *size;
+            HRESULT hr = real->GetPrivateData(g, size, data);
+            if (hr != DXGI_ERROR_NOT_FOUND) return hr;
+            *size = keep;
+        }
         AcquireSRWLockShared(&pdLock);
         HRESULT hr = DXGI_ERROR_NOT_FOUND;
         for (auto& e : pd)
@@ -767,18 +845,20 @@ struct AsyncPso final : ID3D12PipelineState
     {
         HRESULT hr = Put(g, size, data, NULL);
         if (g == WKPDID_D3DDebugObjectNameW || g == WKPDID_D3DDebugObjectName)
-            if (ID3D12PipelineState* r = real) r->SetPrivateData(g, size, data);
+            if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetPrivateData(g, size, data);
         return hr;
     }
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID g, const IUnknown* unk) override
     {
+        InterlockedIncrement(&s_aPrivate);
+        if (ID3D12PipelineState* r = Wait()) return r->SetPrivateDataInterface(g, unk);
         return Put(g, 0, NULL, const_cast<IUnknown*>(unk));
     }
     HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
     {
         if (!name) return E_INVALIDARG;
         Put(WKPDID_D3DDebugObjectNameW, (UINT)((wcslen(name) + 1) * sizeof(wchar_t)), name, NULL);
-        if (ID3D12PipelineState* r = real) r->SetName(name);
+        if (ID3D12PipelineState* r = (state == 1 ? real : NULL)) r->SetName(name);
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void** pp) override
@@ -901,13 +981,15 @@ static DWORD WINAPI AsyncWorker(LPVOID)
         if (SUCCEEDED(hr) && real)
         {
             // the game's name (if it set one) goes on the real pipeline too
-            UINT n = 0;
-            if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, NULL)) && n)
-            {
-                std::vector<BYTE> nm(n);
-                if (SUCCEEDED(a->GetPrivateData(WKPDID_D3DDebugObjectNameW, &n, nm.data())))
-                    real->SetPrivateData(WKPDID_D3DDebugObjectNameW, n, nm.data());
-            }
+            // GLIDEPATH 0.4.1: read the stand-in's own store, never a->GetPrivateData - that one
+            // now waits for the real pipeline, i.e. for this thread (every stand-in stayed
+            // "compiling" forever; Hellblade II, 2026-12-01)
+            std::vector<BYTE> nm;
+            AcquireSRWLockShared(&a->pdLock);
+            for (auto& e : a->pd)
+                if (e.g == WKPDID_D3DDebugObjectNameW && !e.unk) { nm = e.data; break; }
+            ReleaseSRWLockShared(&a->pdLock);
+            if (!nm.empty()) real->SetPrivateData(WKPDID_D3DDebugObjectNameW, (UINT)nm.size(), nm.data());
             Hold(a->key, real, true);
             InterlockedExchangePointer((void* volatile*)&a->real, real);
             InterlockedExchange(&a->state, 1);
@@ -1207,20 +1289,32 @@ static int ScoutRegion(const BYTE* p, SIZE_T n, ScoutHit* hits, int maxHits)
     return got;
 }
 
+static std::vector<BYTE> s_recipeBuf;
+
 static DWORD WINAPI ScoutThread(LPVOID)
 {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     SetThreadDescription(GetCurrentThread(), L"Glidepath shader scout");
+    if (s_loaded) WaitForSingleObject(s_loaded, INFINITE);   // wait so s_fileBuf's range is settled
     static ScoutHit hits[65536];
     for (int pass = 1;; ++pass)
     {
         LARGE_INTEGER a; QueryPerformanceCounter(&a);
+        const BYTE* file0 = NULL; const BYTE* file1 = NULL;
+        AcquireSRWLockShared(&s_lock);
+        if (!s_fileBuf.empty()) { file0 = s_fileBuf.data(); file1 = file0 + s_fileBuf.size(); }
+        ReleaseSRWLockShared(&s_lock);
+        const BYTE* rec0 = s_recipeBuf.empty() ? NULL : s_recipeBuf.data();
+        const BYTE* rec1 = rec0 ? rec0 + s_recipeBuf.size() : NULL;
         SIZE_T scanned = 0; int fresh = 0;
         MEMORY_BASIC_INFORMATION mbi;
         for (BYTE* p = NULL; VirtualQuery(p, &mbi, sizeof(mbi)) == sizeof(mbi); p = (BYTE*)mbi.BaseAddress + mbi.RegionSize)
         {
             if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE || (mbi.Protect & 0xFF) != PAGE_READWRITE || (mbi.Protect & PAGE_GUARD)) continue;
-            int n = ScoutRegion((const BYTE*)mbi.BaseAddress, mbi.RegionSize, hits, 65536);
+            const BYTE* r0 = (const BYTE*)mbi.BaseAddress; const BYTE* r1 = r0 + mbi.RegionSize;
+            if (file0 && r0 < file1 && r1 > file0) continue;   // skip Glidepath's own glidepath_pipelines.bin
+            if (rec0 && r0 < rec1 && r1 > rec0) continue;      // skip Glidepath's own glidepath_recipes.bin
+            int n = ScoutRegion(r0, mbi.RegionSize, hits, 65536);
             scanned += mbi.RegionSize;
             if (!n) continue;
             double t = ScoutSecs();
@@ -1295,7 +1389,6 @@ static void ScoutInit(const char* ini, const char* dir)
 //  shader the recipes name has been found.
 struct Recipe { std::string key; LONG missing; UINT32 seconds; bool compute; bool guess; };
 static int s_ahead = 0, s_aheadThreads = 0, s_aheadScanThreads = 8;
-static std::vector<BYTE> s_recipeBuf;
 static std::vector<Recipe> s_recipes;
 static std::unordered_map<std::string, std::vector<int>> s_aheadWants;      // digest -> recipes waiting for it (s_aheadLock)
 static std::unordered_map<std::string, UINT32> s_aheadSize;                 // digest -> the size the recipe names
@@ -1519,11 +1612,59 @@ static int ShaderStageAndCbs(const BYTE* code, size_t size, int* cbs)
         *cbs = top;
         return stage;
     }
-    return -1;
+    // DXIL (shader model 6): the stage from the DXIL part's program header (same layout as
+    // SHEX's version token), the constant buffers from the PSV0 part's resource table
+    // (Stellar Blade, 2026-12-02: cb count -> root signature holds for all 13,709 compute
+    // pipelines, as in the DXBC games).
+    int stage = -1, top = -1;
+    for (UINT32 c = 0; c < chunks && 32 + c * 4 + 4 <= size; ++c)
+    {
+        UINT32 off = *(const UINT32*)(code + 32 + c * 4);
+        if ((size_t)off + 12 > size) return -1;
+        UINT32 cc = *(const UINT32*)(code + off), len = *(const UINT32*)(code + off + 4);
+        if ((size_t)off + 8 + len > size) return -1;
+        const BYTE* d = code + off + 8;
+        if (cc == CC_DXIL && len >= 4) stage = (int)(*(const UINT32*)d >> 16);
+        else if (cc == 0x30565350 && len >= 8)                 // 'PSV0'
+        {
+            UINT32 rs = *(const UINT32*)d;
+            size_t p = 4 + (size_t)rs;
+            if (p + 4 > len) return -1;
+            UINT32 count = *(const UINT32*)(d + p); p += 4;
+            top = 0;
+            if (count)
+            {
+                if (p + 4 > len) return -1;
+                UINT32 es = *(const UINT32*)(d + p); p += 4;
+                if (es < 16 || p + (size_t)count * es > len) return -1;
+                for (UINT32 i = 0; i < count; ++i)
+                {
+                    const UINT32* e = (const UINT32*)(d + p + (size_t)i * es);   // type, space, lower, upper
+                    if (e[0] != 2) continue;                                       // CBV
+                    UINT32 hi = e[3] == 0xFFFFFFFFu ? e[2] : e[3];
+                    if (hi < 64 && (int)hi + 1 > top) top = (int)hi + 1;
+                }
+            }
+        }
+    }
+    if (stage < 0 || top < 0) return -1;
+    *cbs = top;
+    return stage;
 }
 
 static SRWLOCK s_triedLock = SRWLOCK_INIT;
 static std::unordered_set<UINT64> s_tried;   // (address ^ digest) already tried and failed: not again every pass
+
+// The processors this process may run on - fewer than the machine's when [Advanced] CacheCores
+// keeps the game on one die. Thread counts come from this: 30 compile threads plus 30 build
+// threads on 16 processors held up Stellar Blade's startup for 60 s (2026-12-02).
+static DWORD UsableProcessors(DWORD all)
+{
+    DWORD_PTR proc = 0, sys = 0;
+    if (!GetProcessAffinityMask(GetCurrentProcess(), &proc, &sys) || !proc) return all;
+    DWORD n = 0; for (DWORD_PTR m = proc; m; m &= m - 1) ++n;
+    return n < all ? n : all;
+}
 
 static bool SafeCopy(BYTE* dst, const BYTE* src, size_t n)
 {
@@ -1722,16 +1863,48 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
     SetThreadDescription(GetCurrentThread(), L"Glidepath build-ahead");
     for (;;)
     {
+        if (s_aheadStop) break;
         AcquireSRWLockExclusive(&s_abLock);
-        while ((s_abQueue.empty() && s_guessQueue.empty()) || !s_dev || !s_oCPS) SleepConditionVariableSRW(&s_abCv, &s_abLock, 250, 0);
-        int r;
-        // A small batch of guesses is a level's compute shaders just loaded: nothing stands in for a compute
-        // pipeline, so they go before the graphics recipes that load made ready (stand-ins cover those).
-        // The thousands found while loading wait their turn: let ahead (the limit was 256) they kept 2,000
-        // graphics recipes from being built before the game asked (Khazan, 2026-12-01).
-        if (s_abQueue.empty() || (!s_guessQueue.empty() && s_guessQueue.size() <= 32)) { r = s_guessQueue.back(); s_guessQueue.pop_back(); }
+        while (!s_aheadStop && ((s_abQueue.empty() && s_guessQueue.empty()) || !s_dev || !s_oCPS || !s_gameReady))
+            SleepConditionVariableSRW(&s_abCv, &s_abLock, 250, 0);
+        if (s_aheadStop) { ReleaseSRWLockExclusive(&s_abLock); break; }
+        // Brief settle after the game's first real command queue so driver/NVAPI init finishes first
+        if (!s_asked && s_gameReadyAt)
+        {
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            if ((now.QuadPart - s_gameReadyAt) * 1000.0 / s_freq < 500.0)
+            {
+                ReleaseSRWLockExclusive(&s_abLock);
+                Sleep(50);
+                continue;
+            }
+        }
+        int r = -1;
+        bool takingGuess = false;
+        // Speculative guesses are capped to at most 4 concurrent workers so thousands of unrecorded guesses
+        // never saturate the CPU or starve gameplay / real recipes.
+        if (s_abQueue.empty() || (!s_guessQueue.empty() && s_guessQueue.size() <= 32))
+        {
+            if (s_guessActive < 4)
+            {
+                r = s_guessQueue.back(); s_guessQueue.pop_back();
+                InterlockedIncrement(&s_guessActive);
+                takingGuess = true;
+            }
+            else if (!s_abQueue.empty())
+            {
+                r = s_abQueue.front(); s_abQueue.pop_front();
+            }
+            else
+            {
+                SleepConditionVariableSRW(&s_abCv, &s_abLock, 100, 0);
+                ReleaseSRWLockExclusive(&s_abLock);
+                continue;
+            }
+        }
         else if (!s_abQueue.empty()) { r = s_abQueue.front(); s_abQueue.pop_front(); }
         ReleaseSRWLockExclusive(&s_abLock);
+        if (r < 0) continue;
         const std::string& key = s_recipes[r].key;
         AcquireSRWLockShared(&s_lock);
         bool have = s_held.count(key) != 0;
@@ -1740,15 +1913,27 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
         {
             if (have)
             {
+                if (takingGuess) InterlockedDecrement(&s_guessActive);
                 if (InterlockedIncrement(&s_guessHad) <= 80)
                     PLOG("AHEAD: too late for a guessed compute pipeline at %.1f s - the game had already made it", AheadSecs());
                 continue;
             }
+            while (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4 && !s_aheadStop) Sleep(5);
+            if (s_aheadStop) { if (takingGuess) InterlockedDecrement(&s_guessActive); break; }
             ID3D12PipelineState* gp = NULL; const char* gw = "";
+            InterlockedIncrement(&s_aheadActive);
+            LARGE_INTEGER gt0, gt1; QueryPerformanceCounter(&gt0);
             HRESULT ghr = BuildFromKey(key, &gp, &gw);
+            QueryPerformanceCounter(&gt1);
+            InterlockedDecrement(&s_aheadActive);
+            double gms = (gt1.QuadPart - gt0.QuadPart) * 1000.0 / s_freq;
+            if (gms >= 3.0) InterlockedExchange(&s_aheadCold, 1);
+            else if (gms < 1.0) InterlockedExchange(&s_aheadCold, 0);
+            if (takingGuess) InterlockedDecrement(&s_guessActive);
             if (SUCCEEDED(ghr) && gp)
             {
                 Hold(key, gp, false);
+                InterlockedExchange(&s_aheadFailRun, 0);
                 LONG nb = InterlockedIncrement(&s_guessBuilt);
                 if (nb % 500 == 0)
                 {
@@ -1758,10 +1943,29 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
                     PLOG("AHEAD: %ld guessed compute pipelines built at %.0f s, %zu waiting", nb, AheadSecs(), left);
                 }
             }
-            else if (InterlockedIncrement(&s_guessFailed) <= 3)
-                PLOG("AHEAD: a guessed compute pipeline couldn't be built (%s, 0x%08lX)", gw, (unsigned long)ghr);
+            else
+            {
+                if (InterlockedIncrement(&s_guessFailed) <= 3)
+                    PLOG("AHEAD: a guessed compute pipeline couldn't be built (%s, 0x%08lX)", gw, (unsigned long)ghr);
+                if (ghr != E_INVALIDARG)
+                {
+                    LONG run = InterlockedIncrement(&s_aheadFailRun);
+                    if (ghr == E_OUTOFMEMORY || ghr == DXGI_ERROR_DEVICE_REMOVED || ghr == DXGI_ERROR_DEVICE_RESET ||
+                        ghr == DXGI_ERROR_DEVICE_HUNG || run >= AHEAD_MAX_FAILS_IN_A_ROW)
+                    {
+                        if (InterlockedExchange(&s_aheadStop, 1) == 0)
+                        {
+                            PLOG("AHEAD: build-ahead STOPPED after %ld built (driver: 0x%08lX, %ld failures in a row) - leaving the driver to the game",
+                                 s_aheadBuilt, (unsigned long)ghr, run);
+                            WakeAllConditionVariable(&s_abCv);
+                        }
+                    }
+                }
+            }
+            if (s_aheadCold && s_asked >= 500) Sleep(1);
             continue;
         }
+        if (takingGuess) InterlockedDecrement(&s_guessActive);
         if (have)
         {
             InterlockedIncrement(&s_aheadHad);
@@ -1769,18 +1973,47 @@ static DWORD WINAPI AheadBuildWorker(LPVOID)
                 PLOG("AHEAD: too late for a %s pipeline at %.1f s - the game had already made it", s_recipes[r].compute ? "compute" : "graphics", AheadSecs());
             continue;
         }
+        while (s_aheadCold && s_asked >= 500 && s_aheadActive >= 4 && !s_aheadStop) Sleep(5);
+        if (s_aheadStop) break;
         ID3D12PipelineState* pso = NULL; const char* why = "";
+        InterlockedIncrement(&s_aheadActive);
+        LARGE_INTEGER at0, at1; QueryPerformanceCounter(&at0);
         HRESULT hr = BuildFromKey(key, &pso, &why);
+        QueryPerformanceCounter(&at1);
+        InterlockedDecrement(&s_aheadActive);
+        double ams = (at1.QuadPart - at0.QuadPart) * 1000.0 / s_freq;
+        if (ams >= 3.0) InterlockedExchange(&s_aheadCold, 1);
+        else if (ams < 1.0) InterlockedExchange(&s_aheadCold, 0);
         if (SUCCEEDED(hr) && pso)
         {
             Hold(key, pso, false);
+            InterlockedExchange(&s_aheadFailRun, 0);
             LONG nb = InterlockedIncrement(&s_aheadBuilt);
             if (AheadSecs() > 45 && nb % 1 == 0 && s_aheadLate < 200 && InterlockedIncrement(&s_aheadLate) <= 200)
                 PLOG("AHEAD: built a %s pipeline ahead at %.1f s", s_recipes[r].compute ? "compute" : "graphics", AheadSecs());
         }
-        else if (InterlockedIncrement(&s_aheadFailed) <= 6)
-            PLOG("AHEAD: a %s recipe couldn't be built (%s, 0x%08lX) at %.0f s", s_recipes[r].compute ? "compute" : "graphics", why, (unsigned long)hr, AheadSecs());
+        else
+        {
+            if (InterlockedIncrement(&s_aheadFailed) <= 6)
+                PLOG("AHEAD: a %s recipe couldn't be built (%s, 0x%08lX) at %.0f s", s_recipes[r].compute ? "compute" : "graphics", why, (unsigned long)hr, AheadSecs());
+            if (hr != E_INVALIDARG)
+            {
+                LONG run = InterlockedIncrement(&s_aheadFailRun);
+                if (hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+                    hr == DXGI_ERROR_DEVICE_HUNG || run >= AHEAD_MAX_FAILS_IN_A_ROW)
+                {
+                    if (InterlockedExchange(&s_aheadStop, 1) == 0)
+                    {
+                        PLOG("AHEAD: build-ahead STOPPED after %ld built (driver: 0x%08lX, %ld failures in a row) - leaving the driver to the game",
+                             s_aheadBuilt, (unsigned long)hr, run);
+                        WakeAllConditionVariable(&s_abCv);
+                    }
+                }
+            }
+        }
+        if (s_aheadCold && s_asked >= 500) Sleep(1);
     }
+    return 0;
 }
 
 struct ScanChunk { const BYTE* p; SIZE_T n; };
@@ -1795,7 +2028,7 @@ static volatile LONG64 s_scanRead;
 static DWORD WINAPI AheadScanWorker(LPVOID)
 {
     ScoutHit* hits = (ScoutHit*)VirtualAlloc(NULL, sizeof(ScoutHit) * 16384, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-    if (s_scanGentle) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+    SetThreadPriority(GetCurrentThread(), s_scanGentle ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
     for (;;)
     {
         LONG i = InterlockedIncrement(&s_scanNext) - 1;
@@ -1812,18 +2045,23 @@ static DWORD WINAPI AheadScanWorker(LPVOID)
 static DWORD WINAPI AheadScanThread(LPVOID)
 {
     SetThreadDescription(GetCurrentThread(), L"Glidepath shader scan");
+    if (s_loaded) WaitForSingleObject(s_loaded, INFINITE);   // wait so s_fileBuf's address range is settled before scanning
     const SIZE_T CHUNK = 16u << 20, OVERLAP = 2u << 20;   // a shader across a slice's end is caught by the overlap
     LONG lastFound = -1; int idle = 0;
-    // After the recipes' shaders are all in, the scan for unrecorded compute shaders keeps the
-    // fast pace while the game is loading (its memory in use moves, or new shaders turn up) and
-    // for 20 s after. A flat 1.5 s pause here made the passes 1.9 s apart and the game made 40
-    // pipelines before their shaders were even found (Khazan, 2026-12-01: up to 790 ms stalls).
+    // After the recipes' shaders are nearly all in (or nothing new has turned up for a few passes),
+    // the scan stays quiet so K32QueryWorkingSet doesn't hold Windows' working-set lock for
+    // 100-200 ms every ~500 ms during play (Stellar Blade, 2026-12-03: 32 MB normal streaming
+    // oscillation repeatedly woke full-blast scanning and caused 242 hitches).
+    // While quiet, a cheap GetProcessMemoryInfo poll wakes a single gentle pass only if private
+    // memory climbs 256+ MB above its previous high-water mark (genuine new area load).
     LONG lastGuess = -1; LONG64 lastMB = -1; double activeUntil = 0;
+    SIZE_T peakPriv = 0;
     SIZE_T cap = 4u << 20;                                 // entries; grows to fit
     ULONG_PTR* buf = NULL;
     std::vector<ULONG_PTR> pages;
     for (;;)
     {
+        if (s_aheadStop) break;
         size_t total = s_aheadSize.size();
         static bool complete = false;
         if ((size_t)s_aheadFound >= total && !complete)
@@ -1834,7 +2072,30 @@ static DWORD WINAPI AheadScanThread(LPVOID)
                  s_aheadBuilt, s_aheadHad, s_aheadFailed);
             if (!s_aheadCompute) break;
         }
-        if (complete && AheadSecs() > activeUntil) Sleep(2000);
+        bool mostlyDone = total > 0 && (size_t)s_aheadFound * 100 >= total * 98;
+        // Gentle once nearly all recipes' shaders are found or nothing new turned up for a few passes.
+        bool quiet = (complete || mostlyDone || idle >= 6) && AheadSecs() > activeUntil;
+        if (quiet)
+        {
+            PROCESS_MEMORY_COUNTERS_EX pm = { sizeof(pm) };
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm)))
+                if (pm.PrivateUsage > peakPriv) peakPriv = pm.PrivateUsage;
+            // Wait 30 s when >=98% found, else 15 s, waking for a gentle pass only on a real 256+ MB new-area jump
+            int steps = (complete || mostlyDone) ? 60 : 30;
+            for (int w = 0; w < steps && !s_aheadStop; ++w)
+            {
+                Sleep(500);
+                if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm)))
+                {
+                    if (pm.PrivateUsage > peakPriv + (256u << 20))
+                    {
+                        peakPriv = pm.PrivateUsage;
+                        break;   // run ONE gentle scan for the new area without re-entering full-blast mode
+                    }
+                }
+            }
+            if (s_aheadStop) break;
+        }
         LARGE_INTEGER a; QueryPerformanceCounter(&a);
         // the working set: [0] = number of entries, then one word a page (page number << 12 | flags)
         for (int tries = 0; tries < 4; ++tries)
@@ -1847,6 +2108,14 @@ static DWORD WINAPI AheadScanThread(LPVOID)
             if (GetLastError() != ERROR_BAD_LENGTH || need <= cap) { cap = need > cap ? need : cap * 2; }
             else cap = need;
         }
+        // Exclude Glidepath's own file buffers (s_fileBuf = glidepath_pipelines.bin, s_recipeBuf) so
+        // scanning on a second launch never scrapes our own preloaded shaders or duplicates 150+ MB.
+        const BYTE* file0 = NULL; const BYTE* file1 = NULL;
+        AcquireSRWLockShared(&s_lock);
+        if (!s_fileBuf.empty()) { file0 = s_fileBuf.data(); file1 = file0 + s_fileBuf.size(); }
+        ReleaseSRWLockShared(&s_lock);
+        const BYTE* rec0 = s_recipeBuf.empty() ? NULL : s_recipeBuf.data();
+        const BYTE* rec1 = rec0 ? rec0 + s_recipeBuf.size() : NULL;
         s_scanChunks.clear(); pages.clear();
         SIZE_T inUse = 0;
         if (buf)
@@ -1862,6 +2131,8 @@ static DWORD WINAPI AheadScanThread(LPVOID)
                 if ((e & 0x100) || (e & 0x1F) != 4) continue;
                 const BYTE* va = (const BYTE*)(e & ~(ULONG_PTR)0xFFF);
                 if (va >= self0 && va < self1) continue;
+                if (file0 && va >= file0 && va < file1) continue;
+                if (rec0 && va >= rec0 && va < rec1) continue;
                 pages.push_back((ULONG_PTR)va);
             }
             std::sort(pages.begin(), pages.end());
@@ -1878,10 +2149,7 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         LARGE_INTEGER q; QueryPerformanceCounter(&q);
         InterlockedExchange(&s_scanNext, 0);
         InterlockedExchange64(&s_scanRead, 0);
-        // In play (the recipes' shaders all found, nothing new turning up) the scan goes gently: two
-        // threads at the lowest priority. Eight at full pace took the game's worst frame from 11 to
-        // 16-25 ms (Khazan, 2026-12-01).
-        bool gentle = complete && AheadSecs() > activeUntil;
+        bool gentle = quiet;
         int nThreads = gentle && s_aheadScanThreads > 2 ? 2 : s_aheadScanThreads;
         InterlockedExchange(&s_scanGentle, gentle ? 1 : 0);
         InterlockedExchange(&s_scanBusy, nThreads);
@@ -1898,15 +2166,19 @@ static DWORD WINAPI AheadScanThread(LPVOID)
         if (pass <= 3 || s_aheadFound != lastFound || pass % 40 == 0)
             PLOG("AHEAD: scan %ld at %.1f s - %.0f MB private memory in use (of %.0f MB in use in all) read in %.0f ms (%.0f ms listing it) | shaders found %ld of %zu | recipes ready %ld of %zu, built %ld, the game had first %ld, unpacked %ld, bad copies %ld",
                  pass, AheadSecs(), s_scanRead / 1048576.0, inUse / 1048576.0, ms, listMs, s_aheadFound, total, s_aheadReady, s_recipes.size(), s_aheadBuilt, s_aheadHad, s_aheadUnpacked, s_aheadBad);
-        idle = s_aheadFound == lastFound ? idle + 1 : 0;
+        LONG deltaFound = lastFound >= 0 ? (s_aheadFound - lastFound) : 0;
+        idle = deltaFound == 0 ? idle + 1 : 0;
         lastFound = s_aheadFound;
         LONG64 mb = (LONG64)(s_scanRead >> 20);
-        // Fast only while unrecorded shaders are turning up. Listing the working set holds the process's
-        // memory lock for ~80 ms, and any game thread that page-faults meanwhile waits: with the fast pace
-        // kept up whenever memory moved (always, in play) frames of 40-90 ms came back (Khazan, 2026-12-01).
-        if (s_guessShaders != lastGuess || lastMB < 0) activeUntil = AheadSecs() + 5;
+        // Only extend fast scanning when a meaningful batch (>=10 shaders) is still loading in
+        if ((s_guessShaders != lastGuess && !mostlyDone) || lastMB < 0 || deltaFound >= 10) activeUntil = AheadSecs() + 3;
         lastGuess = s_guessShaders; lastMB = mb;
-        Sleep(complete ? 200 : idle >= 60 ? 1000 : 200);
+        {
+            PROCESS_MEMORY_COUNTERS_EX pm = { sizeof(pm) };
+            if (K32GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof(pm)))
+                if (pm.PrivateUsage > peakPriv) peakPriv = pm.PrivateUsage;
+        }
+        if (!quiet) Sleep(s_asked >= 200 ? 600 : 250);
     }
     if (buf) VirtualFree(buf, 0, MEM_RELEASE);
     InterlockedExchange(&s_aheadScanning, 0);
@@ -1946,9 +2218,10 @@ static void AheadInit(const char* ini, const char* dir)
     if (s_aheadThreads <= 0 || s_aheadThreads > 64)
     {
         SYSTEM_INFO si; GetSystemInfo(&si);
-        s_aheadThreads = (int)si.dwNumberOfProcessors - 2;
+        DWORD usable = UsableProcessors(si.dwNumberOfProcessors);
+        s_aheadThreads = (int)usable - 2;
         if (s_aheadThreads < 4) s_aheadThreads = 4;
-        if (s_aheadThreads > 32) s_aheadThreads = 32;
+        if (s_aheadThreads > 16) s_aheadThreads = 16;
     }
     char path[MAX_PATH]; _snprintf_s(path, sizeof(path), _TRUNCATE, "%sglidepath_recipes.bin", dir);
     FILE* f = NULL;
@@ -2039,18 +2312,17 @@ void PsoInit(const char* ini, const char* dir)
     if (s_cfg.after < 0) s_cfg.after = PRELOAD_AFTER_GAME_PSOS;
     s_testIgnoreExe = GetPrivateProfileIntA("Shaders", "TestIgnoreExe", 0, ini);
     { LARGE_INTEGER fq; QueryPerformanceFrequency(&fq); s_freq = fq.QuadPart; }
-    ScoutInit(ini, dir);
     s_async = GetPrivateProfileIntA("Shaders", "Async", 0, ini) ? 1 : 0;
+    s_asyncWithMod = GetPrivateProfileIntA("Shaders", "AsyncWithD3D12Mod", 0, ini);
     s_asyncThreads = GetPrivateProfileIntA("Shaders", "AsyncThreads", 0, ini);
     if (s_asyncThreads <= 0 || s_asyncThreads > 64)
     {
-        // default: every logical processor but two, 4-32 - the game's own pipeline work
-        // used ~35 threads at startup in Galactic Racer; with 16 a cold first run kept
-        // stand-ins compiling for up to 40 s (2026-11-30)
+        // Fast stand-in compilation on empty/cold caches while leaving 2 threads for the game
         SYSTEM_INFO si; GetSystemInfo(&si);
-        s_asyncThreads = (int)si.dwNumberOfProcessors - 2;
+        DWORD usable = UsableProcessors(si.dwNumberOfProcessors);
+        s_asyncThreads = (int)usable - 2;
         if (s_asyncThreads < 4) s_asyncThreads = 4;
-        if (s_asyncThreads > 32) s_asyncThreads = 32;
+        if (s_asyncThreads > 24) s_asyncThreads = 24;
     }
     s_asyncMaxQueue = GetPrivateProfileIntA("Shaders", "AsyncMaxQueue", 256, ini);
     s_asyncCompute = GetPrivateProfileIntA("Shaders", "AsyncCompute", 0, ini) ? 1 : 0;
@@ -2063,21 +2335,92 @@ void PsoInit(const char* ini, const char* dir)
     WIN32_FILE_ATTRIBUTE_DATA fa = {};
     GetFileAttributesExA(exe, GetFileExInfoStandard, &fa);
     s_exeSize = ((UINT64)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-    PLOG("config: [Shaders] Record = %d | Preload = %d | Hold = %d | PreloadThreads = %d (0 = 4) | MaxHeld = %d",
+    PLOG("config: [Shaders] Record = %d | Preload = %d | Hold = %d | PreloadThreads = %d (0 = auto) | MaxHeld = %d",
          s_cfg.record, s_cfg.preload, s_cfg.hold, s_cfg.threads, s_cfg.maxHeld);
-    AheadInit(ini, dir);
+    // Create s_loaded and start LoadThread BEFORE AheadInit so AheadScanThread waits on
+    // a valid event handle and always sees s_fileBuf's final address range.
     s_loaded = CreateEventA(NULL, TRUE, FALSE, NULL);
     HANDLE t = CreateThread(NULL, 0, LoadThread, NULL, 0, NULL);
     if (t) CloseHandle(t); else SetEvent(s_loaded);
+    AheadInit(ini, dir);
+    ScoutInit(ini, dir);
     if (s_cfg.record && (t = CreateThread(NULL, 0, WriterThread, NULL, 0, NULL))) CloseHandle(t);
 }
 
+// GLIDEPATH 0.4.1: stand-ins off when a d3d12.dll mod runs on Windows' own D3D12Core.
+// RE4RS without its optional Agility SDK files (RE4RS\bin\D3D12) attaches its own
+// objects to pipelines and, when one is replaced, calls into D3D12Core about the
+// pipeline - a stand-in isn't a D3D12Core object, and D3D12Core crashes (reported
+// on RE4 2026-12-01, reproduced by renaming that folder). With the Agility files
+// RE4RS takes another path and stand-ins work.
+static bool InSystemDir(const char* path)
+{
+    char sys[MAX_PATH]; UINT n = GetSystemDirectoryA(sys, MAX_PATH);
+    return n && n < MAX_PATH && _strnicmp(path, sys, n) == 0 && (path[n] == '\\' || path[n] == '/');
+}
+
+static bool D3D12ModOnSystemCore(ID3D12Device* dev, char* mod, size_t modN)
+{
+    HMODULE core = NULL; char corePath[MAX_PATH] = "";
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)*(void**)dev, &core) || !GetModuleFileNameA(core, corePath, MAX_PATH))
+        return false;
+    // RE4 0.4.3: any D3D12Core. A replacement d3d12.dll (e.g. RE4RS, even with Agility SDK)
+    // attaches its own objects to pipelines and can crash D3D12Core on a stand-in.
+    HMODULE mods[1024]; DWORD need = 0;
+    if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &need)) return false;
+    for (DWORD i = 0; i < need / sizeof(HMODULE) && i < 1024; ++i)
+    {
+        char p[MAX_PATH];
+        if (!GetModuleFileNameA(mods[i], p, MAX_PATH)) continue;
+        const char* base = strrchr(p, '\\'); base = base ? base + 1 : p;
+        if (_stricmp(base, "d3d12.dll") == 0 && !InSystemDir(p))
+        { strncpy_s(mod, modN, p, _TRUNCATE); return true; }
+    }
+    return false;
+}
+
+void PsoGameQueueReady()
+{
+    if (InterlockedExchange(&s_gameReady, 1) == 0)
+    {
+        LARGE_INTEGER now; QueryPerformanceCounter(&now);
+        InterlockedExchange64(&s_gameReadyAt, now.QuadPart);
+        WakeAllConditionVariable(&s_abCv);
+    }
+}
+
+static void WaitLoaded();
 void PsoDeviceReady(ID3D12Device* dev, PFN_CPS oCPS, PFN_CRS oCRS)
 {
     if (s_dev || !oCPS) return;
+    WaitLoaded();   // the file check runs on its own thread at startup
+    if (s_otherExe)
+    {
+        char old[MAX_PATH];
+        _snprintf_s(old, sizeof(old), _TRUNCATE, "%s.old", s_path);
+        MoveFileExA(s_path, old, MOVEFILE_REPLACE_EXISTING);
+        PLOG("SHADERS: the game's exe changed since the pipelines were recorded (%llu -> %llu bytes) - old file kept as .old, recording anew",
+             (unsigned long long)s_otherExe, (unsigned long long)s_exeSize);
+        s_otherExe = 0;
+    }
     dev->AddRef();
-    s_dev = dev; s_oCPS = oCPS; s_oCRS = oCRS;
+    AcquireSRWLockExclusive(&s_abLock);
+    s_oCRS = oCRS; s_oCPS = oCPS; s_dev = dev;
+    ReleaseSRWLockExclusive(&s_abLock);
+    WakeAllConditionVariable(&s_abCv);
     PLOG("config: [Shaders] Async = %d | AsyncCompute = %d (guard %d) | AsyncThreads = %d | AsyncMaxQueue = %d", s_async, s_asyncCompute, s_asyncGuard, s_asyncThreads, s_asyncMaxQueue);
+    if (s_async && !s_asyncWithMod)
+    {
+        char mod[MAX_PATH] = "";
+        if (D3D12ModOnSystemCore(dev, mod, sizeof(mod)))
+        {
+            s_async = 0;
+            PLOG("SHADERS: stand-in pipelines OFF - a d3d12.dll mod is loaded (%s); "
+                 "stand-ins can crash alongside D3D12 wrapper mods ([Shaders] AsyncWithD3D12Mod = 1 forces them on). "
+                 "Recording and preloading stay on.", mod);
+        }
+    }
     if (s_async)
     {
         AsyncPso* probe = new AsyncPso();
@@ -2132,6 +2475,7 @@ HRESULT PsoCreateRootSignature(ID3D12Device* d, UINT node, const void* blob, SIZ
 HRESULT PsoCreateStream(ID3D12Device* d, const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID riid, void** pp, PFN_CPS orig)
 {
     WaitLoaded();
+    if (!s_gameReady) PsoGameQueueReady();
     InterlockedIncrement(&s_asked);
     std::string key;
     std::vector<ShaderRef> shaders;
